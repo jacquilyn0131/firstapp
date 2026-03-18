@@ -1,31 +1,46 @@
+import pymysql
+
 from flask import Flask, request, jsonify
 from flask_socketio import SocketIO
-from flask_mysqldb import MySQL
 
 app = Flask(__name__)
 
-app.config['MYSQL_HOST'] = 'localhost'
-app.config['MYSQL_USER'] = 'root'
-app.config['MYSQL_PASSWORD'] = 'Celiz0131@'  
-app.config['MYSQL_DB'] = 'motionguard_db'
-
-mysql = MySQL(app)
+db = pymysql.connect(
+    host="localhost",
+    user="root",
+    password="",
+    database="motionguard_db",
+    cursorclass=pymysql.cursors.Cursor,
+    autocommit=True
+)
 
 socketio = SocketIO(app)
 
 ALARM_ENABLED = True
 
+last_trigger_time = 0
+cooldown = 3  
+
 @app.route("/motion", methods=["POST"])
 def motion():
-    global ALARM_ENABLED
+    global ALARM_ENABLED, last_trigger_time
+
+    import time
+    current_time = time.time()
+
+    if current_time - last_trigger_time < cooldown:
+        return jsonify({"message": "Ignored (cooldown)", "alarm": ALARM_ENABLED})
+
+    last_trigger_time = current_time
+
     data = request.json
     motion_detected = data.get("motion", False)
 
     print("Motion received:", motion_detected)
 
-    cur = mysql.connection.cursor()
+    cur = db.cursor()
     cur.execute("INSERT INTO motion_logs (motion_detected) VALUES (%s)", (motion_detected,))
-    mysql.connection.commit()
+    db.commit()
     cur.close()
 
     socketio.emit("motion_alert", {"motion": motion_detected, "alarm": ALARM_ENABLED})
@@ -35,7 +50,7 @@ def motion():
 
 @app.route("/history", methods=["GET"])
 def history():
-    cur = mysql.connection.cursor()
+    cur = db.cursor()
     cur.execute("SELECT motion_detected, detected_at FROM motion_logs ORDER BY detected_at DESC")
     rows = cur.fetchall()
     cur.close()

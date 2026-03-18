@@ -5,16 +5,17 @@ import random
 url = "http://127.0.0.1:5000/motion"
 
 while True:
+    try:
+        motion = random.choices([True, False], weights=[1, 4])[0]
 
-    motion = random.choice([True, False])
+        if motion:
+            payload = {"motion": True}
+            response = requests.post(url, json=payload)
 
-    payload = {
-        "motion": motion
-        }
+            print("MOTION DETECTED!")
+            print("Server Response:", response.json())
 
-    response = requests.post(url,json=payload)
+    except Exception as e:
+        print("Error:", e)
 
-    print("SEnt:", payload)
-    print("Server Response:", response.json())
-
-    time.sleep(3)
+    time.sleep(2)
