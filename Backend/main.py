@@ -1,94 +1,131 @@
-import pymysql
-
 from flask import Flask, request, jsonify
 from flask_socketio import SocketIO
+from flask_cors import CORS
+import pymysql
+import time
 
 app = Flask(__name__)
+CORS(app)
+socketio = SocketIO(app, cors_allowed_origins="*")
 
 db = pymysql.connect(
     host="localhost",
     user="root",
-    password="",
+    password="Celiz0131@",
     database="motionguard_db",
     cursorclass=pymysql.cursors.Cursor,
     autocommit=True
 )
 
-socketio = SocketIO(app)
-
 ALARM_ENABLED = True
-
 last_trigger_time = 0
 cooldown = 3  
+MOTION_DISPLAY_TIME = 4
+
+def load_alarm_state():
+    """Safely load alarm status from DB, default to False if not found."""
+    global ALARM_ENABLED
+    try:
+        cur = db.cursor()
+        cur.execute("SELECT status FROM alarm_settings WHERE id = 1")
+        result = cur.fetchone()
+        if result is not None:
+            ALARM_ENABLED = bool(result[0])
+        else:
+            ALARM_ENABLED = False
+        cur.close()
+    except Exception as e:
+        print("Error loading alarm:", e)
+        ALARM_ENABLED = False
+
+load_alarm_state()
+
+def update_alarm_status(status: bool):
+    global ALARM_ENABLED
+    try:
+        cur = db.cursor()
+        cur.execute("UPDATE alarm_settings SET status = %s WHERE id = 1", (int(status),))
+        db.commit()
+        ALARM_ENABLED = status
+        socketio.emit("alarm_status", {"alarm": ALARM_ENABLED})
+    except Exception as e:
+        db.rollback()
+        print("Failed to update alarm:", e)
+        raise
+    finally:
+        cur.close()
 
 @app.route("/motion", methods=["POST"])
 def motion():
     global ALARM_ENABLED, last_trigger_time
-
-    import time
     current_time = time.time()
-
+    
     if current_time - last_trigger_time < cooldown:
-        return jsonify({"message": "Ignored (cooldown)", "alarm": ALARM_ENABLED})
-
-    last_trigger_time = current_time
+        return jsonify({"message": "Cooldown active", "alarm": ALARM_ENABLED})
 
     data = request.json
-    motion_detected = data.get("motion", False)
+    motion_detected = bool(data.get("motion", False))
+    last_trigger_time = current_time
 
-    print("Motion received:", motion_detected)
+    if motion_detected:
+        try:
+            cur = db.cursor()
+            cur.execute("INSERT INTO motion_logs (motion_detected) VALUES (%s)", (1,))
+            cur.close()
+        except Exception as e:
+            print("DB Error:", e)
 
-    cur = db.cursor()
-    cur.execute("INSERT INTO motion_logs (motion_detected) VALUES (%s)", (motion_detected,))
-    db.commit()
-    cur.close()
+        socketio.emit("motion_alert", {"motion": True, "alarm": ALARM_ENABLED})
 
-    socketio.emit("motion_alert", {"motion": motion_detected, "alarm": ALARM_ENABLED})
+        def reset_ui():
+            time.sleep(MOTION_DISPLAY_TIME)
+            socketio.emit("motion_alert", {"motion": False, "alarm": ALARM_ENABLED})
+        
+        socketio.start_background_task(reset_ui)
 
     return jsonify({"message": "Motion recorded", "alarm": ALARM_ENABLED})
 
-
 @app.route("/history", methods=["GET"])
 def history():
-    cur = db.cursor()
-    cur.execute("SELECT motion_detected, detected_at FROM motion_logs ORDER BY detected_at DESC")
-    rows = cur.fetchall()
-    cur.close()
+    try:
+        cur = db.cursor()
+        cur.execute("SELECT id, motion_detected, detected_at FROM motion_logs ORDER BY detected_at DESC LIMIT 50")
+        rows = cur.fetchall()
+        cur.close()
+       
+        data = [{"id": r[0], "motion": bool(r[1]), "timestamp": str(r[2])} for r in rows]
+        return jsonify(data)
+    except Exception as e:
+        print("DB Error:", e)
+        return jsonify([])
 
-    data = [{"motion": r[0], "time": str(r[1])} for r in rows]
-    return jsonify(data)
-
+@app.route("/history/<int:log_id>", methods=["DELETE"])
+def delete_history(log_id):
+    try:
+        cur = db.cursor()
+        cur.execute("DELETE FROM motion_logs WHERE id = %s", (log_id,))
+        cur.close()
+        return jsonify({"success": True}), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 @app.route("/alarm", methods=["POST"])
 def toggle_alarm_http():
-    global ALARM_ENABLED
     data = request.json
-    ALARM_ENABLED = bool(data.get("alarm", True))
-    socketio.emit("alarm_status", {"alarm": ALARM_ENABLED})
-    return jsonify({"alarm": ALARM_ENABLED})
-
-
-@app.route("/alarm", methods=["GET"])
-def get_alarm_http():
-    return jsonify({"alarm": ALARM_ENABLED})
-
-
-@socketio.on("connect")
-def connect():
-    print("Client connected")
-
-
-@socketio.on("disconnect")
-def disconnect():
-    print("Client disconnected")
-
+    status = bool(data.get("alarm", True))
+    try:
+        update_alarm_status(status)
+        return jsonify({"alarm": ALARM_ENABLED})
+    except:
+        return jsonify({"error": "Failed to update"}), 500
 
 @socketio.on("toggle_alarm")
 def handle_toggle_alarm(data):
-    global ALARM_ENABLED
-    ALARM_ENABLED = bool(data.get("alarm", True))
-    socketio.emit("alarm_status", {"alarm": ALARM_ENABLED})
-
+    status = bool(data.get("alarm", True))
+    try:
+        update_alarm_status(status)
+    except:
+        pass 
 
 if __name__ == "__main__":
     socketio.run(app, host="0.0.0.0", port=5000, debug=True)
